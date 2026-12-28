@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>用手折展開圖</title>
+<meta name="description" content="打開鏡頭，用手指捏住展開圖的一個面往上折，折成立方體或正四面體，再用手掌接住它。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="用手折展開圖">
+<meta property="og:description" content="打開鏡頭，用手指捏住展開圖的一個面往上折，折成立方體或正四面體，再用手掌接住它。">
+<meta property="og:url" content="https://iweilai0924.github.io/fold-the-net/">
+<meta property="og:image" content="https://iweilai0924.github.io/fold-the-net/docs/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg stroke='%233c3c3c' stroke-width='1.5'%3E%3Cpath fill='%23fce8cf' d='M12 4h8v8h-8zM12 20h8v8h-8z'/%3E%3Cpath fill='%23379c39' d='M4 12h8v8H4zM20 12h8v8h-8z'/%3E%3Cpath fill='%23f0e900' d='M12 12h8v8h-8z'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;overflow:hidden;overscroll-behavior:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;background:#2b3036;color:#fff;font-family:"Noto Sans TC","PingFang TC",sans-serif}
+  #stage{position:fixed;inset:0;transform:scaleX(-1);touch-action:none}
+  #stage.hot{cursor:grab}
+  #stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+  #stage video{object-fit:cover}
+  .tip{position:absolute;left:0;top:0;width:34px;height:34px;margin:-17px;border-radius:50%;border:4px solid #fff;box-shadow:0 0 0 2px #1d212680,0 0 14px #fff8;opacity:0;pointer-events:none}
+  .tip.on{opacity:1}
+  .tip.down{background:#fff;transform-origin:center}
+  .deg{position:absolute;left:0;top:0;padding:.2em .55em;border-radius:10px;background:#1d2126e0;font:700 clamp(24px,2.6vw,38px)/1.2 "Avenir Next","Noto Sans TC",sans-serif;white-space:nowrap;opacity:0;pointer-events:none;font-variant-numeric:tabular-nums}
+  .deg.on{opacity:1}
+  .deg.full{background:#379c39}
+  #msg{position:absolute;left:50%;top:6vh;transform:translateX(-50%);padding:.55em 1.1em;border-radius:12px;background:#1d2126e0;font-size:clamp(20px,2.8vw,38px);font-weight:700;text-align:center;text-wrap:balance;transition:opacity .3s;width:max-content;max-width:92vw;pointer-events:none}
+  #msg.off{opacity:0}
+  #bar{position:fixed;left:0;right:0;bottom:calc(3vh + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;justify-content:center;gap:10px 28px;white-space:nowrap;pointer-events:none}
+  #bar div{display:flex;gap:10px}
+  button{font-family:inherit;font-weight:700;font-size:20px;line-height:1;padding:.8em 1.1em;border:0;border-radius:12px;background:#fff;color:#3c3c3c;cursor:pointer;pointer-events:auto;touch-action:manipulation}
+  @media (hover:hover){button:hover{background:#fce8cf}}
+  button.now,button.now:hover{background:#379c39;color:#fff}
+  button:focus-visible{outline:4px solid #f0e900}
+  @media (max-width:900px){#bar{gap:10px 14px}button{font-size:17px;padding:.75em .85em}}
+</style>
+<div id="stage"><video id="cam" autoplay muted playsinline></video><canvas id="gl"></canvas><i class="tip"></i><i class="tip"></i></div>
+<div class="deg"></div><div class="deg"></div>
+<div id="msg" role="status">鏡頭準備中，第一次要等一下</div>
+<div id="bar"><div><button id="cube">立方體</button><button id="tetra">正四面體</button></div><div><button id="next">換一種</button><button id="fold">折起來</button><button id="flat">攤開</button></div></div>
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.js"}}</script>
+<script src="palm.js"></script>
+<script src="hand-track.js"></script>
+<script src="nets.js"></script>
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
+import { FilesetResolver, HandLandmarker } from './vendor/mp/vision_bundle.mjs';
+
+const CFG = {
+  vfov: 42,                                        // 估計的鏡頭垂直視角（度）
+  far: .5,                                         // 展開圖浮在鏡頭前多遠（公尺）
+  edge: { cube: .066, tetra: .094 }, palmEdge: { cube: .046, tetra: .066 },   // 邊長（公尺）：浮在空中時、落在手上時
+  magnet: 8, finish: 22,                           // 差幾度以內自動吸到定位：捏著時、放開時
+  paper: ['#379c39', '#f0e900', '#fce8cf', '#8dc556'], ink: '#3c3c3c',        // 數感的標準色與輔助色；相對的面同色
+  catchMs: 450, letGoMs: 250, palmLostMs: 700,     // 手打開多久接住、握拳多久放掉、手不見多久放掉
+};
+const HAND = { fingerStraight: .88, fingerCurled: .8, pinchOn: .3, pinchOff: .55, matchDist: .45, handMinCutoff: 1.2, handBeta: 8, grabOnMs: 60, grabOffMs: 130, handKeepMs: 300, holdGraceMs: 700, lostAfterMs: 120 };
+const $ = id => document.getElementById(id), DEG = 180 / Math.PI, clamp = THREE.MathUtils.clamp, UP = new THREE.Vector3(0, 1, 0);
+const say = t => { if (t) $('msg').textContent = t; $('msg').classList.toggle('off', !t); };
+const near = (a, b, dt, rate) => a + (b - a) * (1 - Math.exp(-dt * rate));
+
+// ---- 3D 場景（鏡頭在原點，看向 −z，單位公尺）----
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.toneMapping = THREE.NoToneMapping; renderer.shadowMap.enabled = true;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(CFG.vfov, 1, .02, 10);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), .04).texture; scene.environmentIntensity = .38;
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); scene.add(sun, sun.target); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.radius = 4;
+Object.assign(sun.shadow.camera, { left: -.2, right: .2, top: .2, bottom: -.2, near: .05, far: 1.2 }); sun.shadow.bias = -.0006; sun.shadow.normalBias = .0012;
+const obj = new THREE.Group(); obj.position.z = -CFG.far; scene.add(obj);
+
+// 掌心上的柔邊影子
+const sc = document.createElement('canvas'); sc.width = sc.height = 128;
+{ const g = sc.getContext('2d'), r = g.createRadialGradient(64, 64, 6, 64, 64, 64); r.addColorStop(0, 'rgba(20,10,5,.6)'); r.addColorStop(.55, 'rgba(20,10,5,.32)'); r.addColorStop(1, 'rgba(20,10,5,0)'); g.fillStyle = r; g.fillRect(0, 0, 128, 128); }
+const blob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false })); blob.visible = false; scene.add(blob);
+
+// 看不見的手：只寫深度，手永遠擋在紙的前面（後半段是手掌，粗一點）
+const FINGERS = [[1, 2], [2, 3], [3, 4], [5, 6], [6, 7], [7, 8], [9, 10], [10, 11], [11, 12], [13, 14], [14, 15], [15, 16], [17, 18], [18, 19], [19, 20], [0, 1], [0, 5], [0, 9], [0, 13], [0, 17], [5, 9], [9, 13], [13, 17], [1, 5]];
+const ghost = new THREE.MeshBasicMaterial({ colorWrite: false }), rod = new THREE.CylinderGeometry(.0075, .0085, 1, 10);
+const ghosts = [0, 1].map(() => FINGERS.map(() => { const m = new THREE.Mesh(rod, ghost); m.renderOrder = -1; m.visible = false; scene.add(m); return m; }));
+
+// ---- 展開圖 ----
+let net, ang = [], meshes = [], which = { cube: 0, tetra: 0 }, auto = null, done = false, doneAt = 0, everFolded = false;
+const view = { ...Nets.VIEW }, goalView = { ...Nets.VIEW }, off = new THREE.Vector3(); let edge = CFG.edge.cube, hop = 0, wide = [1, 1];
+
+function paper(F) {                                 // 一張面的貼圖：摺線畫虛線，外框畫實線
+  const xs = F.poly.map(p => p[0]), zs = F.poly.map(p => p[2]), x0 = Math.min(...xs), z0 = Math.min(...zs), S = 512, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d'), at = p => [(p[0] - x0) * S, (p[2] - z0) * S]; g.fillStyle = CFG.paper[F.color]; g.fillRect(0, 0, S, S); g.strokeStyle = CFG.ink; g.lineCap = 'butt';
+  for (const e of F.edges) { g.setLineDash(e.fold ? [S / 17, S / 17] : []); g.lineWidth = e.fold ? 13 : 20; g.beginPath(); g.moveTo(...at(e.a)); g.lineTo(...at(e.b)); g.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  const geo = new THREE.BufferGeometry(), tri = []; for (let i = 1; i < F.poly.length - 1; i++) tri.push(0, i, i + 1);
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(F.poly.flat(), 3)); geo.setAttribute('uv', new THREE.Float32BufferAttribute(F.poly.flatMap(p => [p[0] - x0, 1 - (p[2] - z0)]), 2)); geo.setIndex(tri); geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: t, roughness: .9, side: THREE.DoubleSide, emissive: 0xffffff, emissiveIntensity: 0 })); m.castShadow = m.receiveShadow = true; m.matrixAutoUpdate = false; m.userData = { flash: 0, hot: 0 }; return m;
+}
+function load(kind, i) {
+  meshes.forEach(m => { m.geometry.dispose(); m.material.map.dispose(); m.material.dispose(); m.removeFromParent(); }); holds.clear(); snap.clear(); palm = null; auto = null; done = false;
+  net = Nets.build(kind, i); which[kind] = i; ang = net.faces.map(() => 0); meshes = net.faces.map((F, f) => { const m = paper(F); m.userData.f = f; obj.add(m); return m; });
+  Object.assign(goalView, Nets.VIEW); view.yaw = Nets.VIEW.yaw + Math.atan2(Math.sin(view.yaw - Nets.VIEW.yaw), Math.cos(view.yaw - Nets.VIEW.yaw)); hop = 1; off.copy(centre());
+  const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Nets.VIEW.elev).multiply(new THREE.Quaternion().setFromAxisAngle(UP, Nets.VIEW.yaw)), b = new THREE.Box3(); net.faces.forEach(F => F.poly.forEach(p => b.expandByPoint(v3(p).applyQuaternion(q)))); wide = [b.max.x - b.min.x, b.max.y - b.min.y];
+  for (const k of ['cube', 'tetra']) $(k).classList.toggle('now', k === kind); $('next').textContent = `換一種 ${i + 1}/${Nets.SOLIDS[kind].nets.length}`;
+}
+const v3 = a => new THREE.Vector3(...a), at = (f, p) => v3(Nets.place(net, ang, f, p));
+const centre = () => { const b = new THREE.Box3(); net.faces.forEach((F, f) => F.poly.forEach(p => b.expandByPoint(at(f, p)))); return b.getCenter(new THREE.Vector3()); };
+function shape() {                                  // 把每一面擺到折好的位置
+  meshes.forEach((m, f) => { const o = at(f, [0, 0, 0]), x = at(f, [1, 0, 0]).sub(o), y = at(f, [0, 1, 0]).sub(o), z = at(f, [0, 0, 1]).sub(o); m.matrix.makeBasis(x, y, z).setPosition(o); m.matrixWorldNeedsUpdate = true; });
+}
+const project = v => { const p = v.clone().project(camera); return [(p.x + 1) / 2 * innerWidth, (1 - p.y) / 2 * innerHeight]; };   // 畫面座標（鏡像之前）
+function fit() {                                    // 邊長：手機螢幕窄，縮到整張展開圖都看得到
+  const h = 2 * Math.tan(camera.fov * Math.PI / 360) * CFG.far, [x, y] = done ? [1.9, 1.9] : wide; return Math.min(CFG.edge[net.kind], .84 * h * camera.aspect / x, .56 * h / y);
+}
+const cellPx = () => innerHeight / 2 / Math.tan(camera.fov * Math.PI / 360) / -obj.position.z * edge;
+
+// ---- 捏：面會沿著摺線轉；捏在中間那一面或旁邊的空白處，整個會跟著轉 ----
+const ray = new THREE.Raycaster(), holds = new Map();
+function pick(x, y) {                               // 沒捏準也沒關係，附近的面也算
+  const R = innerHeight / 810;
+  for (const r of [0, 14, 30]) for (let k = 0; k < (r ? 8 : 1); k++) {
+    ray.setFromCamera(new THREE.Vector2((x + r * R * Math.cos(k * Math.PI / 4)) / innerWidth * 2 - 1, 1 - (y + r * R * Math.sin(k * Math.PI / 4)) / innerHeight * 2), camera);
+    const h = ray.intersectObjects(meshes, false)[0]; if (h) return { f: h.object.userData.f, g: h.object.worldToLocal(h.point.clone()).toArray() };
+  }
+  return null;
+}
+function near2(x, y) { const c = project(obj.localToWorld(off.clone())), r = Math.max(...net.faces.flatMap((F, f) => F.poly.map(p => { const q = project(obj.localToWorld(at(f, p))); return Math.hypot(q[0] - c[0], q[1] - c[1]); }))); return Math.hypot(x - c[0], y - c[1]) < r * 1.35; }
+function grab(id, x, y, fist) {
+  const h = pick(x, y);
+  if (h && h.f !== net.base && ![...holds.values()].some(o => o.f === h.f)) {
+    auto = null; const g = Nets.lever(net, h.f, h.g), p = project(obj.localToWorld(at(h.f, g))), t = ang[h.f];
+    holds.set(id, { f: h.f, g, dx: p[0] - x, dy: p[1] - y, x, y, dir: t < .02 ? 1 : t > net.max - .02 ? -1 : 0, mark: t });
+  } else if (!fist && !auto && (h || near2(x, y))) holds.set(id, { f: -1, x, y });
+}
+function drag(id, x, y) {
+  const h = holds.get(id); if (!h) return;
+  if (h.f < 0) { goalView.yaw += (x - h.x) * .008; goalView.elev = clamp(goalView.elev + (y - h.y) * .008, .08, 1.53); view.yaw = goalView.yaw; view.elev = goalView.elev; h.x = x; h.y = y; return; }
+  h.x = x; h.y = y; const px = x + h.dx, py = y + h.dy, u = cellPx(), a = [...ang];
+  const want = Nets.solve(ang[h.f], h.dir, net.max, t => { a[h.f] = t; const q = project(obj.localToWorld(v3(Nets.place(net, a, h.f, h.g)))); return ((q[0] - px) ** 2 + (q[1] - py) ** 2) / u / u; });
+  let t = ang[h.f] + (want - ang[h.f]) * .5; const M = CFG.magnet / DEG;
+  if (want > net.max - M) t = near(ang[h.f], net.max, .016, 30); else if (want < M * .6) t = near(ang[h.f], 0, .016, 30);
+  if (Math.abs(t - h.mark) > .05) { h.dir = Math.sign(t - h.mark); h.mark = t; }
+  set(h.f, t);
+}
+function release(id) {
+  const h = holds.get(id); holds.delete(id); if (!h || h.f < 0) return;
+  if (net.max - ang[h.f] < CFG.finish / DEG) snap.set(h.f, net.max); else if (ang[h.f] < CFG.finish / DEG) snap.set(h.f, 0);
+}
+const snap = new Map();                             // 放開後自己滑到定位的面
+function set(f, t) {
+  if (Math.abs(net.max - t) < .004) t = net.max; if (t < .004) t = 0;
+  if (t === net.max && ang[f] !== net.max) meshes[f].userData.flash = 1; if (t > .5) everFolded = true; ang[f] = t;
+}
+function play(dir) { holds.clear(); snap.clear(); auto = { dir, t: 0, from: [...ang], order: dir > 0 ? net.order : [...net.order].reverse() }; if (dir < 0) { palm = null; done = false; reset(); } }
+const reset = () => { Object.assign(goalView, Nets.VIEW); const T = 2 * Math.PI; goalView.yaw += Math.round((view.yaw - goalView.yaw) / T) * T; };
+
+$('cube').onclick = () => load('cube', which.cube); $('tetra').onclick = () => load('tetra', which.tetra);
+$('next').onclick = () => load(net.kind, (net.i + 1) % Nets.SOLIDS[net.kind].nets.length);
+$('fold').onclick = () => play(1); $('flat').onclick = () => play(-1);
+{ const st = $('stage'), X = e => innerWidth - e.clientX, id = e => 'p' + e.pointerId;      // 滑鼠、觸控螢幕也能折；觸控時兩根手指可以各拉一個面
+  st.onpointerdown = e => { st.setPointerCapture(e.pointerId); grab(id(e), X(e), e.clientY); };
+  st.onpointermove = e => { drag(id(e), X(e), e.clientY); if (e.pointerType !== 'mouse') return; const h = pick(X(e), e.clientY); hoverMouse = h ? h.f : -1; st.classList.toggle('hot', !!h); };
+  st.onpointerup = st.onpointercancel = e => release(id(e)); }
+let hoverMouse = -1;
+
+// ---- 手 ----
+let hands, src, W = 1280, H = 720, lastVideoT = -1, palm = null, tips = [], camError = '';
+const track = HT.createTracker(HAND), was = new Map(), fpx = () => H / 2 / Math.tan(CFG.vfov * Math.PI / 360), V = a => new THREE.Vector3(...a);
+const toScreen = (x, y) => { const k = Math.max(innerWidth / W, innerHeight / H); return [innerWidth / 2 + (x * H - W / 2) * k, innerHeight / 2 + (y * H - H / 2) * k]; };
+function detect(now) {
+  if (!hands || !src || src.readyState < 2 || src.currentTime === lastVideoT) return; lastVideoT = src.currentTime;
+  const r = hands.detectForVideo(src, now); let ds = r.landmarks.map((lm, i) => { const c = HT.palmCenter(lm); return { lm, wl: r.worldLandmarks[i], cx: c[0] * W, cy: c[1] * H, s: Math.hypot((lm[0].x - lm[9].x) * W, (lm[0].y - lm[9].y) * H) }; });
+  ds = ds.filter((d, i) => !ds.some((o, j) => j < i && Math.hypot(o.cx - d.cx, o.cy - d.cy) < .6 * Math.max(o.s, d.s)));                 // 同一隻手有時會被認成兩隻
+  track.update(ds.map(d => ({
+    x: (d.lm[4].x + d.lm[8].x) / 2 * W / H, y: (d.lm[4].y + d.lm[8].y) / 2,               // 拇指尖和食指尖的中間
+    classify: () => { const g = HT.classify(d.wl, d.lm, W, H, false, HAND); d.g = g; return { ...g, closed: g.pinch < HAND.pinchOn ? true : g.pinch > HAND.pinchOff ? false : null }; },
+  })), now);
+  ghosts.flat().forEach(m => m.visible = false);
+  ds.forEach((d, i) => {
+    const hd = track.hands.find(h => Math.abs(h.rx - (d.lm[4].x + d.lm[8].x) / 2 * W / H) + Math.abs(h.ry - (d.lm[4].y + d.lm[8].y) / 2) < 1e-9); if (!hd) return; d.id = hd.id;
+    const p = Palm.solve(d.lm, d.wl, W, H, fpx(), palm && palm.id === hd.id ? palm.up : null); if (!p) return;
+    // 折好之後，手打開一下就接住
+    if (done && !palm && !hd.down && ![...holds.keys()].includes(hd.id) && d.g.pose === 'open') { hd.openAt ??= now; if (now - hd.openAt > CFG.catchMs) palm = { id: hd.id, f: new Palm.Filter(), t: now, shut: null }; } else if (!palm) hd.openAt = null;
+    if (palm && palm.id === hd.id) {
+      palm.t = now; palm.up = p.up; const s = palm.f.push(p, now), n = V(s.up), f = V(s.dir); f.addScaledVector(n, -f.dot(n)).normalize();
+      const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3().crossVectors(n, f), n, f)), u = n.clone().addScaledVector(UP, .45).normalize(), max = 26 / DEG;
+      if (u.angleTo(UP) > max) { const ax = new THREE.Vector3().crossVectors(UP, u).normalize(); u.copy(UP).applyAxisAngle(ax, max); }
+      palm.pos = V(s.pos); palm.flat = q; palm.q = new THREE.Quaternion().setFromUnitVectors(n, u).multiply(q);
+      if (d.g.pose === 'fist' || d.g.nCurled >= 3) { palm.shut ??= now; if (now - palm.shut > CFG.letGoMs) palm = null; } else palm.shut = null;
+      return;
+    }
+    const D = Math.max(.08, -obj.position.z - edge * 2.4);                                  // 手指放在紙的前面
+    FINGERS.forEach(([a, b], k) => { const A = V(p.pts[a]), B = V(p.pts[b]); A.multiplyScalar(D / -A.z); B.multiplyScalar(D / -B.z); const v = B.sub(A), L = v.length(), m = ghosts[i][k], s = D / -p.pts[8][2] * (k > 14 ? 1.45 : 1); m.position.copy(A).addScaledVector(v, .5); m.scale.set(s, L, s); m.quaternion.setFromUnitVectors(UP, v.divideScalar(L)); m.visible = true; });
+  });
+}
+function handsAct(now) {
+  if (palm && now - palm.t > CFG.palmLostMs) palm = null;
+  const ps = track.pointers(now); tips = ps.filter(p => !palm || p.id !== palm.id).map(p => { const [x, y] = toScreen(p.x, p.y); return { id: p.id, x, y, down: p.down, fist: p.pose === 'fist' }; });
+  if (!ps.length) ghosts.flat().forEach(m => m.visible = false);
+  for (const p of tips) { if (p.down && !was.get(p.id)) grab(p.id, p.x, p.y, p.fist); else if (p.down) drag(p.id, p.x, p.y); else if (was.get(p.id)) release(p.id); was.set(p.id, p.down); }
+  for (const id of was.keys()) if (!tips.some(p => p.id === id)) { release(id); was.delete(id); }
+}
+
+function resize() {
+  const w = innerWidth, h = innerHeight; renderer.setSize(w, h, false); const k = Math.max(w / W, h / H);
+  camera.fov = 2 * Math.atan(h / k / 2 / fpx()) * DEG; camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+let prev = performance.now(); const times = [], qa = new THREE.Quaternion(), qb = new THREE.Quaternion();
+function frame(now) {
+  requestAnimationFrame(frame); const dt = Math.min(.1, (now - prev) / 1000); prev = now; times.push(dt); if (times.length > 120) times.shift();
+  try { detect(now); handsAct(now); } catch (e) { console.error(e); }
+  // 自動折／攤開：一面接一面
+  if (auto) { auto.t += dt; let live = false; auto.order.forEach((f, i) => { const k = clamp((auto.t - i * .32) / .65, 0, 1), to = auto.dir > 0 ? net.max : 0; if (k < 1) live = true; set(f, auto.from[f] + (to - auto.from[f]) * k * k * (3 - 2 * k)); }); if (!live) auto = null; }
+  for (const [f, to] of snap) { if ([...holds.values()].some(h => h.f === f) || auto) { snap.delete(f); continue; } set(f, near(ang[f], to, dt, 16)); if (ang[f] === to) snap.delete(f); }
+  const busy = [...holds.values()].some(h => h.f >= 0), full = net.order.every(f => ang[f] === net.max);
+  if (full && !done && !(auto && auto.dir < 0)) { done = true; doneAt = now; hop = 1; goalView.elev = .5; }
+  if (!full && done && !busy && !auto) { done = false; reset(); } if (!full && palm && !busy) palm = null;
+  // 位置：平常浮在畫面中間；折好後手打開，就落到手上
+  if (done && !holds.size && now - doneAt > 900) goalView.yaw += dt * (palm ? .5 : .7);
+  if (!busy) { view.yaw = near(view.yaw, goalView.yaw, dt, 7); view.elev = near(view.elev, goalView.elev, dt, 5); }
+  hop = Math.max(0, hop - dt / .55); const kind = net.kind, onPalm = palm && palm.pos; edge = near(edge, onPalm ? CFG.palmEdge[kind] : fit(), dt, 8);
+  if (!busy) { const c = onPalm ? new THREE.Vector3() : centre(); off.lerp(c, 1 - Math.exp(-dt * 6)); }
+  qb.setFromAxisAngle(UP, view.yaw); if (onPalm) qa.copy(palm.q).multiply(qb); else qa.setFromAxisAngle(new THREE.Vector3(1, 0, 0), view.elev).multiply(qb);
+  if (!busy) { onPalm || obj.userData.wasPalm ? obj.quaternion.slerp(qa, 1 - Math.exp(-dt * 12)) : obj.quaternion.copy(qa); if (onPalm) obj.userData.wasPalm = 1; else if (obj.quaternion.angleTo(qa) < .02) obj.userData.wasPalm = 0; }
+  obj.scale.setScalar(edge * (1 + .16 * Math.sin(Math.PI * hop)));
+  const goal = (onPalm ? palm.pos.clone() : new THREE.Vector3(0, .004, -CFG.far)); mid.lerp(goal, 1 - Math.exp(-dt * (onPalm ? 14 : 7)));
+  obj.position.copy(off).multiplyScalar(-obj.scale.x).applyQuaternion(obj.quaternion).add(mid);
+  shape(); obj.updateMatrixWorld(true);
+  blob.visible = !!onPalm && mid.distanceTo(palm.pos) < .03; if (blob.visible) { blob.position.copy(palm.pos); blob.quaternion.copy(palm.flat).multiply(LIE); blob.scale.setScalar(edge * 1.9); }
+  // 被指到的面亮一點；折到定位閃一下
+  const hot = new Set([...holds.values()].map(h => h.f)); if (!holds.size) { tips.forEach(p => { const h = pick(p.x, p.y); if (h && h.f !== net.base) hot.add(h.f); }); if (hoverMouse !== net.base) hot.add(hoverMouse); }
+  meshes.forEach((m, f) => { const u = m.userData; u.flash = Math.max(0, u.flash - dt / .5); u.hot = near(u.hot, hot.has(f) ? 1 : 0, dt, 14); m.material.emissiveIntensity = .13 * u.hot + .45 * u.flash; });
+  sun.target.position.copy(obj.position); sun.position.copy(obj.position).add(SUN); renderer.render(scene, camera);
+  // 指尖的圓圈與夾角
+  document.querySelectorAll('.tip').forEach((el, i) => { const p = tips[i]; el.className = 'tip' + (p ? ' on' + (p.down ? ' down' : '') : ''); if (p) el.style.transform = `translate(${p.x}px,${p.y}px) scale(${p.down ? .6 : 1})`; });
+  const hs = [...holds.values()].filter(h => h.f >= 0); document.querySelectorAll('.deg').forEach((el, i) => { const h = hs[i]; el.classList.toggle('on', !!h); if (!h) return; const a = 180 - ang[h.f] * DEG, full = ang[h.f] === net.max; el.classList.toggle('full', full); el.textContent = `夾角 ${full && kind === 'tetra' ? a.toFixed(1) : Math.round(a)}°`; el.style.transform = `translate(${clamp(innerWidth - h.x, 90, innerWidth - 90)}px,${Math.max(70, h.y - 64)}px) translate(-50%,-100%)`; });
+  if (ready) say(camError || (done && !palm && now - doneAt < 8000 ? src ? '折好了！把手打開，接住它' : '折好了！' : !everFolded ? src ? '用手指捏住一個面，往上折' : '拉住一個面，往上折' : ''));
+}
+const mid = new THREE.Vector3(0, .004, -CFG.far), LIE = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2), SUN = new THREE.Vector3(-.16, .38, .3); let ready = false;
+
+async function loadHands() {
+  const fs = await FilesetResolver.forVisionTasks('vendor/mp/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: 'models/hand_landmarker.task', delegate }, runningMode: 'VIDEO', numHands: 2 });
+  try { return await make('GPU'); } catch { return make('CPU'); }
+}
+load('cube', 0); resize(); edge = fit(); requestAnimationFrame(frame);
+window.__net = { state: () => ({ kind: net.kind, i: net.i, ang: ang.map(a => a * DEG), max: net.max * DEG, base: net.base, order: net.order, done, palm: !!palm, holds: [...holds.values()].map(h => h.f), tips, yaw: view.yaw, elev: view.elev, pos: obj.position.toArray(), edge, everFolded, fps: times.length / times.reduce((a, b) => a + b, 0), msg: $('msg').className === 'off' ? '' : $('msg').textContent, deg: [...document.querySelectorAll('.deg.on')].map(e => e.textContent), hd: track.hands.map(h => [h.id, h.pose, +h.pinch.toFixed(2), h.down]) }),
+  // 測試用：面 f 的施力點，折到 t（0～1）時在畫面的哪裡（鏡像之前）
+  spot: (f, t) => { const a = [...ang]; if (t !== undefined) a[f] = t * net.max; const g = Nets.lever(net, f, net.faces[f].c); return project(obj.localToWorld(v3(Nets.place(net, a, f, g)))); }, pick, load,
+  box: () => { const q = net.faces.flatMap((F, f) => F.poly.map(p => project(obj.localToWorld(at(f, p))))), x = q.map(p => p[0]), y = q.map(p => p[1]); return [Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y)]; } };
+try {
+  hands = await loadHands(); say('請允許使用鏡頭（畫面不會上傳）');
+  const st = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }, audio: false }), v = $('cam'); v.srcObject = st; await v.play();
+  const dim = () => { if (v.videoWidth) { W = v.videoWidth; H = v.videoHeight; resize(); } }; dim(); v.onresize = dim; src = v;      // 手機轉向時，鏡頭畫面的寬高會對調
+} catch (e) {
+  console.error(e); camError = e.name === 'NotAllowedError' ? '鏡頭沒有打開。可以直接在畫面上拉著折，或允許鏡頭後重新整理' : '找不到鏡頭，可以直接在畫面上拉著折'; setTimeout(() => camError = '', 7000);
+}
+ready = true;
+</script>
+</html>
