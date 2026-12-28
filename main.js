@@ -1,13 +1,16 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from './vendor/three/RoomEnvironment.js';
 import { FilesetResolver, HandLandmarker } from './vendor/mp/vision_bundle.mjs';
-import { Camera2D, GhostHand, HandShadow, Confetti, touchShade, setTouch } from './ar.js?v=2';
+import { Camera2D, HandMask, HandShadow, Confetti, touchShade, setTouch } from './ar.js?v=4';
 
 const CFG = {
   vfov: 42,                                        // 估計的鏡頭視角（度）：橫的畫面，上下看得到多少
   far: .5,                                         // 還沒放到手上時，展開圖浮在鏡頭前多遠（公尺）
   edge: { cube: .066, tetra: .094 }, palmEdge: { cube: .042, tetra: .06 },    // 邊長（公尺）：浮著的時候、在手上的時候
-  magnet: 8, finish: 26,                           // 差幾度以內自動吸到定位：捏著時、放開時
+  magnet: 8, finish: 26,                           // 用滑鼠：差幾度以內自動吸到定位（捏著時、放開時）
+  handMagnet: 16, handFinish: .4, unlock: 25,      // 用手捏比較不準，放寬：折過四成放開就算折好（打開時反過來，要打開四成）；已經折好的面要拉開 25 度以上才會打開
+  lean: .45,                                       // 只剩最後一面時，它自己先彎過來多少（1＝完全折好）
+  gripFull: .62,                                   // 握到幾成就完全折好（不用握到底，才看得到它合起來）
   paper: ['#379c39', '#f0e900', '#fce8cf', '#8dc556'], ink: '#3c3c3c',        // 數感的標準色與輔助色；相對的面同色
   catchMs: 220, lostMs: 1100, lostHeldMs: 2600,    // 手打開多久接住；手不見多久放掉（另一隻手正在折的時候等久一點）
   curlStart: .3, curlEnd: .66,                     // 手指彎到什麼程度開始折、完全折好
@@ -19,18 +22,16 @@ const near = (a, b, dt, rate) => a + (b - a) * (1 - Math.exp(-dt * rate)), ease 
 const phone = matchMedia('(pointer:coarse)').matches;
 
 // ---- 3D 場景（鏡頭在原點，看向 −z，單位公尺）----
-const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true, stencil: true });
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), alpha: true, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.toneMapping = THREE.NoToneMapping; renderer.shadowMap.enabled = true;
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(CFG.vfov, 1, .02, 10);
 scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), .04).texture; scene.environmentIntensity = .38;
 const sun = new THREE.DirectionalLight(0xffffff, 1.2), SUN = new THREE.Vector3(-.12, .36, .34); scene.add(sun, sun.target); sun.castShadow = true; sun.shadow.mapSize.setScalar(768); sun.shadow.radius = 7;
 Object.assign(sun.shadow.camera, { left: -.2, right: .2, top: .2, bottom: -.2, near: .05, far: 1.2 }); sun.shadow.bias = -.0006; sun.shadow.normalBias = .0012;
 const obj = new THREE.Group(); obj.position.z = -CFG.far; scene.add(obj);
-const cam2d = new Camera2D(scene), ghosts = [new GhostHand(scene, cam2d, 1), new GhostHand(scene, cam2d, 2)], shade = new HandShadow(scene, 1), confetti = new Confetti(scene, CFG.paper);
+const cam2d = new Camera2D(scene), hm = new HandMask(cam2d), shapes = hm.hands, front = hm.front.value, shade = new HandShadow(scene, hm), confetti = new Confetti(scene, CFG.paper); scene.add(hm.over);
 // 接到手上時的一圈波紋
 const ring = new THREE.Mesh(new THREE.RingGeometry(.93, 1, 64), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false, side: THREE.DoubleSide })); ring.visible = false; ring.userData.t = 9; scene.add(ring);
-// 夾角：畫在摺線旁邊的扇形
-const arcs = [0, 1].map(() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(26 * 3), 3)); g.setIndex(Array.from({ length: 24 }, (_, i) => [0, i + 1, i + 2]).flat()); const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: .8, side: THREE.DoubleSide, depthWrite: false })); m.frustumCulled = false; m.visible = false; obj.add(m); return m; });
 
 // ---- 展開圖 ----
 // ang：現在的角度；goal：要去的角度；vel：轉動的速度。紙像有彈性，會晃一下再停
@@ -51,7 +52,7 @@ function paper(F) {                                 // 一個面：有厚度的�
   const mat = touchShade(new THREE.MeshStandardMaterial({ map: t, roughness: .92, side: THREE.DoubleSide, emissive: 0xffffff, emissiveIntensity: 0 })), m = new THREE.Mesh(geo, [mat, side]); m.castShadow = m.receiveShadow = true; m.matrixAutoUpdate = false; m.userData = { flash: 0, hot: 0, drag: 0, last: null }; return m;
 }
 function load(kind, i) {
-  meshes.forEach(m => { m.geometry.dispose(); m.material[0].map.dispose(); m.material[0].dispose(); m.removeFromParent(); }); holds.clear(); auto = null; done = party = false; grip = 'wait';
+  meshes.forEach(m => { m.geometry.dispose(); m.material[0].map.dispose(); m.material[0].dispose(); m.removeFromParent(); }); holds.clear(); auto = null; done = party = false; grip = 'wait'; last = null; left = 0;
   net = Nets.build(kind, i); which[kind] = i; ang = net.faces.map(() => 0); goal = [...ang]; vel = [...ang]; meshes = net.faces.map((F, f) => { const m = paper(F); m.userData.f = f; obj.add(m); return m; });
   Object.assign(goalView, Nets.VIEW); view.yaw = Nets.VIEW.yaw + Math.atan2(Math.sin(view.yaw - Nets.VIEW.yaw), Math.cos(view.yaw - Nets.VIEW.yaw)); hop = 1; flatC = centre(ang); if (!anchor) off.copy(flatC);
   const q = new THREE.Quaternion().setFromAxisAngle(RIGHT, Nets.VIEW.elev).multiply(new THREE.Quaternion().setFromAxisAngle(UP, Nets.VIEW.yaw)), b = new THREE.Box3(); net.faces.forEach(F => F.poly.forEach(p => b.expandByPoint(V(p).applyQuaternion(q)))); wide = [b.max.x - b.min.x, b.max.y - b.min.y];
@@ -73,29 +74,58 @@ const cellPx = () => innerHeight / 2 / Math.tan(camera.fov * Math.PI / 360) / -o
 const ray = new THREE.Raycaster(), holds = new Map();
 function hit(x, y) { ray.setFromCamera(new THREE.Vector2(x / innerWidth * 2 - 1, 1 - y / innerHeight * 2), camera); const h = ray.intersectObjects(meshes, false)[0]; return h ? { f: h.object.userData.f, g: h.object.worldToLocal(h.point.clone()).setY(0).toArray() } : null; }
 function pick(x, y, loose) {                        // 沒捏準也沒關係，附近的面也算；用手捏的時候放得更寬
-  const h = hit(x, y); if (h && !(loose && h.f === net.base)) return h; const R = innerHeight / 810;
+  const h = hit(x, y); if (loose && !done) {          // 用手捏：還沒折好的面比較容易捏到；正正捏在折好的面或中間那一面上，才算捏那一面
+    const rest = net.order.filter(f => goal[f] !== net.max), only = rest.length === 1, far = f => { const q = onScreen(f, net.faces[f].c); return Math.hypot(q[0] - x, q[1] - y) / cellPx(); };
+    let b = null, d = h && !rest.includes(h.f) ? far(h.f) + (only ? .3 : .2) : only ? 1.5 : .8; if (h && rest.includes(h.f)) return h; rest.forEach(f => { const e = far(f); if (e < d) { d = e; b = { f, g: net.faces[f].c }; } }); if (b) return b; if (h) return h;
+  }
+  if (h && !(loose && h.f === net.base)) return h; const R = innerHeight / 810;
   for (const r of loose ? [14, 28] : [14, 30]) for (let k = 0; k < 8; k++) { const q = hit(x + r * R * Math.cos(k * Math.PI / 4), y + r * R * Math.sin(k * Math.PI / 4)); if (q && !(loose && q.f === net.base)) return q; }
   if (h) return h; if (!loose) return null;
   let best = null, d = cellPx() * .95; net.order.forEach(f => { const q = onScreen(f, net.faces[f].c), e = Math.hypot(q[0] - x, q[1] - y); if (e < d) { d = e; best = { f, g: net.faces[f].c }; } }); return best;
 }
 function near2(x, y) { const c = project(obj.localToWorld(off.clone())), r = Math.max(...net.faces.flatMap((F, f) => F.poly.map(p => { const q = onScreen(f, p); return Math.hypot(q[0] - c[0], q[1] - c[1]); }))); return Math.hypot(x - c[0], y - c[1]) < r * 1.35; }
 function grab(id, x, y, fist, loose) {
-  const h = pick(x, y, loose);
+  if (loose && performance.now() - shutAt < 700) return; let h = pick(x, y, loose); const taken = [...holds.values()].map(o => o.f);
+  if (h && loose && taken.includes(h.f)) { const o = net.order.filter(f => !taken.includes(f)).map(f => { const q = onScreen(f, net.faces[f].c); return [Math.hypot(q[0] - x, q[1] - y), f]; }).sort((a, b) => a[0] - b[0])[0]; h = o && o[0] < cellPx() ? { f: o[1], g: net.faces[o[1]].c } : null; }      // 兩隻手捏在同一個地方：第二隻改捏旁邊的面
+  if (h && loose && last?.lean && h.f === last.f) { shutLast(); return; }
   if (h && h.f !== net.base && ![...holds.values()].some(o => o.f === h.f)) {
     if (auto) stopAuto(); if (grip === 'fold' || grip === 'open') grip = 'wait'; const g = Nets.lever(net, h.f, loose ? net.faces[h.f].c : h.g), p = onScreen(h.f, g), t = ang[h.f];      // 用手捏的位置本來就不準，一律當作捏在面的中間
-    holds.set(id, { f: h.f, g, dx: p[0] - x, dy: p[1] - y, x, y, dir: t < .02 ? 1 : t > net.max - .02 ? -1 : 0, mark: t });
+    holds.set(id, { f: h.f, g, dx: p[0] - x, dy: p[1] - y, x, y, dir: t < .02 ? 1 : t > net.max - .02 ? -1 : 0, mark: t, loose, lock: loose && goal[h.f] === net.max, t0: goal[h.f], ox: x, oy: y });
+    if (loose) { const o = holds.get(id), q = onScreen(h.f, net.faces[h.f].c, held(h.f, o.t0)); o.ox -= q[0]; o.oy -= q[1]; }
   } else if (!fist && !auto && (h || near2(x, y))) holds.set(id, { f: -1, x, y, t: performance.now() });
+}
+const held = (f, t) => { const a = [...ang]; a[f] = t; return a; };
+// 用手折：看手從捏住的地方移動了多少，不看手在哪裡。因為斜著看時，一個面攤平和折起來在畫面上可能是同一個位置，看位置就怎麼拉都不會動
+function pull(h, x, y) {
+  const c = net.faces[h.f].c, u = cellPx(), s = onScreen(h.f, c, held(h.f, h.t0)), a = onScreen(h.f, c, held(h.f, 0)), b = onScreen(h.f, c, held(h.f, net.max)), dx = (x - h.ox - s[0]) / u, dy = (y - h.oy - s[1]) / u;
+  const vx = (b[0] - a[0]) / u, vy = (b[1] - a[1]) / u, L = Math.hypot(vx, vy), clear = THREE.MathUtils.smoothstep(L, .2, .5), along = L > 1e-4 ? (dx * vx + dy * vy) / L : 0, any = Math.max(0, Math.hypot(dx, dy) - .08) * (h.t0 > net.max / 2 ? -1 : 1);       // 折的方向看得清楚就算順著那個方向的量；看不清楚就往哪邊拉都算
+  return clamp(h.t0 + net.max * (clear * along + (1 - clear) * any) / Math.max(.68 * L, .38), 0, net.max);
 }
 function drag(id, x, y, now = performance.now()) {
   const h = holds.get(id); if (!h) return;
   if (h.f < 0) { const dx = (x - h.x) * .008, dt = Math.max(.008, (now - h.t) / 1000); if (anchor) spin.yaw += dx; else { goalView.yaw += dx; view.yaw = goalView.yaw; goalView.elev = clamp(goalView.elev + (y - h.y) * .008, .08, 1.53); view.elev = goalView.elev; } if (dx || dt > .05) spin.v = near(spin.v, dx / dt, dt, 14); h.x = x; h.y = y; h.t = now; return; }
-  h.x = x; h.y = y; const px = x + h.dx, py = y + h.dy, u = cellPx(), a = [...ang];
-  const want = Nets.solve(goal[h.f], h.dir, net.max, t => { a[h.f] = t; const q = onScreen(h.f, h.g, a); return ((q[0] - px) ** 2 + (q[1] - py) ** 2) / u / u; }), M = CFG.magnet / DEG;
+  if (h.stuck) return; h.x = x; h.y = y; const px = x + h.dx, py = y + h.dy, u = cellPx(), a = [...ang];
+  const want = h.loose ? pull(h, x, y) : Nets.solve(goal[h.f], h.dir, net.max, t => { a[h.f] = t; const q = onScreen(h.f, h.g, a); return ((q[0] - px) ** 2 + (q[1] - py) ** 2) / u / u; }), M = (h.loose ? CFG.handMagnet : CFG.magnet) / DEG; if (h.lock) { if (want > net.max - CFG.unlock / DEG) return; h.lock = false; }
   const t = want > net.max - M ? net.max : want < M * .6 ? 0 : want; if (Math.abs(t - h.mark) > .05) { h.dir = Math.sign(t - h.mark); h.mark = t; } goal[h.f] = t; if (t > .5) everFolded = true;
+  if (h.loose && (t === net.max ? h.t0 < net.max : t === 0 && h.t0 === net.max)) h.stuck = true;      // 用手折到底就卡住，放手離開時才不會又被帶回去；要再動就重新捏一次
 }
 function release(id) {
   const h = holds.get(id); holds.delete(id); if (!h || h.f < 0) return;
-  if (net.max - goal[h.f] < CFG.finish / DEG) goal[h.f] = net.max; else if (goal[h.f] < CFG.finish / DEG) goal[h.f] = 0;
+  const need = last?.lean && last.f === h.f ? .3 : h.loose ? (h.t0 > net.max / 2 ? 1 - CFG.handFinish : CFG.handFinish) : 1 - CFG.finish / DEG / net.max;
+  if (goal[h.f] > net.max * need) goal[h.f] = net.max; else if (goal[h.f] < CFG.finish / DEG) goal[h.f] = 0;
+}
+// 只剩最後一面：它先自己彎過來，像盒蓋一樣開著，捏一下（或碰到、或點一下）就合起來。
+// 如果是把折好的打開一面，就不要動它，不然一打開又合回去
+let last = null, left = 0, shutAt = -1e9;
+const shutLast = () => { goal[last.f] = net.max; last = null; shutAt = performance.now(); everFolded = true; };
+function lastOne(now) {
+  const rest = net.order.filter(f => goal[f] !== net.max), n = rest.length, was = left; left = n;
+  if (last && (n !== 1 || rest[0] !== last.f)) { if (n > 1 && last.lean && goal[last.f] === net.max * CFG.lean) goal[last.f] = 0; last = null; }
+  if (n !== 1 || auto || grip === 'fold' || grip === 'open' || net.order.length < 3) return; last ??= { f: rest[0], t: now, lean: was > 1, armed: false, touch: 0 }; if (!last.lean) return;
+  if ([...holds.values()].some(h => h.f >= 0)) { last.t = now; return; } if (goal[last.f] < net.max * CFG.lean) goal[last.f] = net.max * CFG.lean;
+  const mids = net.order.map(f => [f, onScreen(f, net.faces[f].c)]), pts = tips.flatMap(p => [[p.x, p.y], p.poke ?? [p.x, p.y]]).map(p => mids.map(([f, q]) => [Math.hypot(p[0] - q[0], p[1] - q[1]) / cellPx(), f]).sort((a, b) => a[0] - b[0]));
+  const d = Math.min(9, ...pts.filter(p => p[0][1] === last.f).map(p => p[0][0]));       // 手指要離最後一面最近才算碰到它，伸手去拉別的面不算
+  if (d > 1.1 || now - last.t > 900) last.armed = true; if (last.armed && d < .75 && now - last.t > 350) { last.touch ||= now; if (now - last.touch > 100) shutLast(); } else last.touch = 0;
 }
 const stopAuto = () => { goal = [...ang]; auto = null; };
 function play(dir) { holds.clear(); grip = 'wait'; auto = { dir, t: 0, from: [...ang], order: dir > 0 ? net.order : [...net.order].reverse() }; if (dir < 0) { done = party = false; reset(); } }
@@ -123,51 +153,46 @@ function bend(w) {                                  // 手指彎的程度：張�
   const d = (a, b) => Math.hypot(w[a].x - w[b].x, w[a].y - w[b].y, w[a].z - w[b].z), r = [5, 9, 13, 17].map(m => d(m, m + 3) / Math.max(d(m, m + 1) + d(m + 1, m + 2) + d(m + 2, m + 3), 1e-6)).sort((a, b) => a - b); return Math.sqrt(Math.max(0, 1 - (r[1] + r[2]) / 2));
 }
 function catchIt(hd, P, now) {                      // 展開圖落到這隻手上
-  anchor = { id: hd.id, f: new Palm.Lock(), up: P.up, t: now, base: hd.bend, yaw: 0, bend: new Palm.Euro(1.8, 3) }; hold(P, now); start(.5); spin.yaw = spin.v = 0; grip = 'wait'; curl = 0;
+  anchor = { id: hd.id, f: new Palm.Lock(), up: P.up, t: now, base: hd.bend, yaw: 0, bend: new Palm.Euro(1.3, 2.5) }; hold(P, now); start(.5); spin.yaw = spin.v = 0; grip = 'wait'; curl = 0;
   const r = RIGHT.clone().applyQuaternion(anchor.q.clone().invert()); anchor.yaw = Math.atan2(-r.z, r.x) + .18; ring.userData.t = 0; hop = 1;      // 接住時，展開圖的橫向對齊畫面的橫向，之後就固定在手上
 }
 function hold(P, now) { anchor.raw = P.pos; const s = anchor.f.push(P, now, [...holds.values()].some(h => h.f >= 0)); anchor.pos = V(s.pos); anchor.q = palmQ(s.up, s.dir); anchor.up = P.up; anchor.t = now; }
 function detect(now) {
   if (!hands || !src || src.readyState < 2 || src.currentTime === lastVideoT) return false; lastVideoT = src.currentTime;
   const t0 = performance.now(), cv = cam2d.grab(src, W, H), r = hands.detectForVideo(cv, now); cost = cost ? cost * .95 + (performance.now() - t0) * .05 : performance.now() - t0; const lit = cam2d.read(now); if (lit) relight();
-  let ds = r.landmarks.map((lm, i) => { const c = HT.palmCenter(lm); return { lm, wl: r.worldLandmarks[i], cx: c[0] * W, cy: c[1] * H, s: Math.hypot((lm[0].x - lm[9].x) * W, (lm[0].y - lm[9].y) * H) }; });
-  ds = ds.filter((d, i) => !ds.some((o, j) => j < i && Math.hypot(o.cx - d.cx, o.cy - d.cy) < .6 * Math.max(o.s, d.s)));                 // 同一隻手有時會被認成兩隻
+  let ds = r.landmarks.map((lm, i) => { return { lm, wl: r.worldLandmarks[i], s: Math.hypot((lm[0].x - lm[9].x) * W, (lm[0].y - lm[9].y) * H) }; });
+  const same = (a, b) => a.lm.reduce((t, q, k) => t + Math.hypot((q.x - b.lm[k].x) * W, (q.y - b.lm[k].y) * H), 0) / 21 < .3 * Math.max(a.s, b.s);
+  ds = ds.filter((d, i) => !ds.some((o, j) => j < i && same(o, d)));                 // 同一隻手有時會被認成兩隻：21 個點幾乎都疊在一起才算。不能只看手掌近不近，不然另一隻手伸到手掌上方時會被丟掉
   track.update(ds.map(d => ({
     x: (d.lm[4].x + d.lm[8].x) / 2 * W / H, y: (d.lm[4].y + d.lm[8].y) / 2,               // 拇指尖和食指尖的中間
     classify: () => { const g = HT.classify(d.wl, d.lm, W, H, false, HAND); d.g = g; return { ...g, closed: g.pinch < HAND.pinchOn ? true : g.pinch > HAND.pinchOff ? false : null }; },
   })), now);
   if (ds.length) seen = now;
-  ds.forEach(d => { d.hd = track.hands.find(h => Math.abs(h.rx - (d.lm[4].x + d.lm[8].x) / 2 * W / H) + Math.abs(h.ry - (d.lm[4].y + d.lm[8].y) / 2) < 1e-9); d.P = Palm.solve(d.lm, d.wl, W, H, fpx(), d.hd?.up ?? null); if (d.hd && d.P) { d.hd.up = d.P.up; d.hd.bend = bend(d.wl); } });
+  ds.forEach(d => { d.hd = track.hands.find(h => Math.abs(h.rx - (d.lm[4].x + d.lm[8].x) / 2 * W / H) + Math.abs(h.ry - (d.lm[4].y + d.lm[8].y) / 2) < 1e-9); d.P = Palm.solve(d.lm, d.wl, W, H, fpx(), d.hd?.up ?? null); if (d.hd && d.P) { d.hd.up = d.P.up; d.hd.bend = bend(d.wl); d.hd.poke = [d.lm[8].x * W / H, d.lm[8].y]; } });
   ds = ds.filter(d => d.hd && d.P);
-  // 托著紙的手換了編號（追丟又回來）：離原來的位置夠近就當成同一隻
-  if (anchor && !ds.some(d => d.hd.id === anchor.id)) { const d = ds.filter(d => !holds.has(d.hd.id)).map(d => [V(d.P.pos).distanceTo(anchor.pos), d]).sort((a, b) => a[0] - b[0])[0]; if (d && d[0] < .1) { anchor.id = d[1].hd.id; } }
+  // 托著紙的手換了編號（追丟又回來）：離原來的位置夠近就當成同一隻。要是追丟之後才出現的手；原本就在旁邊捏紙的那隻不算
+  if (anchor && !ds.some(d => d.hd.id === anchor.id)) { const d = ds.filter(d => !holds.has(d.hd.id) && d.hd.born > anchor.t).map(d => [V(d.P.pos).distanceTo(anchor.pos), d]).sort((a, b) => a[0] - b[0])[0]; if (d && d[0] < .1) { anchor.id = d[1].hd.id; } }
   if (!anchor && ![...holds.keys()].some(k => k[0] === 'h')) for (const d of ds) { if (d.hd.down || d.g.pose !== 'open') { d.hd.openAt = null; continue; } d.hd.openAt ??= now; if (now - d.hd.openAt > CFG.catchMs) { holds.clear(); catchIt(d.hd, d.P, now); break; } }
-  ghosts.forEach(G => G.hide()); let g = 1, w = [0, 0];
+  let g = 1; const w = [0, 0], used = new Set();
   for (const d of ds) {
-    const mine = anchor && d.hd.id === anchor.id, G = ghosts[mine ? 0 : g ? g-- : 0]; if (!G || G.on) continue; if (lit) G.sample(cam2d, d.lm);
-    if (mine) {
-      if (now - anchor.t > 250) start(.22); hold(d.P, now); squeeze(anchor.bend.step(d.hd.bend, now), now);
-      // 手指張開時墊在紙的下面；彎起來以後就會擋在紙的前面
-      const b = blend < .75 ? .3 : THREE.MathUtils.lerp(.04, -.09, THREE.MathUtils.smoothstep(curl, .55, .75)); G.pose(dirs(d.lm), i => Math.max(.06, -d.P.pts[i][2] + (i === 0 || i % 4 === 1 ? curl > .9 ? -.09 : blend < .75 ? .3 : .022 : b)), i => -d.P.pts[i][2]); w[0] = curl > .55 ? 1 : 0;
-    } else { const k = [...holds.entries()].find(([id, h]) => id === d.hd.id && h.f >= 0)?.[1]; reach(G, d, k); w[G === ghosts[1] ? 1 : 0] = 1; }
+    const mine = anchor && d.hd.id === anchor.id, i = mine ? 0 : g ? g-- : 0, G = shapes[i]; if (used.has(G)) continue; used.add(G); G.t = now;
+    if (mine) { if (now - anchor.t > 250) start(.22); hold(d.P, now); squeeze(anchor.bend.step(d.hd.bend, now), now); w[0] = THREE.MathUtils.smoothstep(curl, .8, .98); G.pose(dirs(d.lm), i => -d.P.pts[i][2]); }      // 托著的手在紙的下面；握緊了才整隻蓋過去
+    else { const z = i => -d.P.pts[i][2], far = !anchor && ![...holds.keys()].includes(d.hd.id) && (z(4) + z(8)) / 2 > -obj.position.z + .12; d.hd.front = near(d.hd.front ?? 1, far ? 0 : 1, .033, 8); w[i] = d.hd.front; G.pose(dirs(d.lm), z); }       // 另一隻手一律在紙的上面；只有紙還沒落到手上時，離紙很遠的手才算在後面
   }
-  setTouch(ghosts, w); return true;
-}
-function reach(G, d, k) {                           // 另一隻手：捏著或靠近的時候擋在紙的前面；明顯在紙的後面，就讓紙擋住它
-  const z = i => -d.P.pts[i][2], tip = (z(4) + z(8)) / 2, close = Math.min(...net.faces.flatMap((F, f) => F.poly.map(p => -obj.localToWorld(at(f, p)).z))) - .012;
-  const behind = !k && tip > -obj.position.z + .08, s = behind ? 0 : (k ? -obj.localToWorld(at(k.f, k.g)).z - .015 : Math.min(tip, close)) - tip; d.hd.dz = d.hd.dz === undefined ? s : near(d.hd.dz, s, .033, 14);
-  G.pose(dirs(d.lm), i => Math.max(.06, behind ? z(i) + d.hd.dz : Math.min(z(i) + d.hd.dz, close)), z);
+  shapes.forEach((G, i) => { if (used.has(G)) return; if (now - (G.t ?? -1e9) > 260) G.hide(); else w[i] = front.getComponent(i); });       // 偶爾漏認一兩格，先留著上一格的手形，才不會閃
+  front.set(w[0], w[1]); setTouch(shapes, anchor ? [0, w[1]] : w, -obj.position.z - .012); return true;
 }
 function squeeze(b, now) {                          // 托著紙的手慢慢握起來，紙就跟著折；折好後再握一次、張開，就攤平
   const busy = [...holds.values()].some(h => h.f >= 0); anchor.base = b < anchor.base ? b : grip === 'idle' && curl < .08 ? near(anchor.base, b, .033, .25) : anchor.base; const s = clamp(anchor.base + .05, CFG.curlStart, .42);        // 有些人張開手時手指本來就微彎，從那裡開始算
   curl = clamp((b - s) / (CFG.curlEnd - s), 0, 1); if (busy || auto) { grip = 'wait'; return; }
   const full = goal.every((t, f) => f === net.base || t === net.max);
+  if (grip === 'wait' && curl < .4) anchor.base = near(anchor.base, b, .033, 1.6);          // 剛用另一隻手折完，托著的手多半微彎：把現在的彎度當成起點
   if (grip === 'wait' && curl < .12) grip = 'idle';
   if (grip === 'shut' && curl < .3) { grip = 'idle'; everFist = true; }
-  if (grip === 'idle' && !full && curl > .04) { grip = 'fold'; anchor.from = [...goal]; }
-  if (grip === 'idle' && full && curl > .85) grip = 'open';
-  if (grip === 'fold') { const p = clamp(curl / .94, 0, 1); net.order.forEach(f => { goal[f] = anchor.from[f] + (net.max - anchor.from[f]) * p; }); if (p === 1) grip = 'shut'; else if (curl < .02) { goal = [...anchor.from]; grip = 'idle'; } }
-  if (grip === 'open') { const p = clamp(curl / .85, 0, 1); net.order.forEach(f => { goal[f] = net.max * p; }); if (curl < .03) { goal.fill(0); grip = 'idle'; } }
+  if (grip === 'idle' && !full && curl > .04) { grip = 'fold'; anchor.from = [...goal]; anchor.few = goal.filter(t => t !== net.max).length <= 2; }      // few：只差最後一面，輕輕一握就合起來
+  if (grip === 'idle' && full && curl > .88) grip = 'open';
+  if (grip === 'fold') { let p = clamp(curl / (anchor.few ? .35 : CFG.gripFull), 0, 1); if (p > .85) p = 1; net.order.forEach(f => { goal[f] = anchor.from[f] + (net.max - anchor.from[f]) * p; }); if (p === 1) grip = 'shut'; else if (curl < .02) { goal = [...anchor.from]; grip = 'idle'; } }
+  if (grip === 'open') { const p = clamp(curl / .82, 0, 1); net.order.forEach(f => { goal[f] = net.max * p; }); if (curl < .03) { goal.fill(0); grip = 'idle'; } }
 }
 function relight() {                                // 紙的亮度、顏色、光的方向跟著現場
   const L = cam2d.light(), e = clamp((L.lum / .62) ** 1.7, .13, 1), k = .25; sun.intensity += (.84 * e - sun.intensity) * k; scene.environmentIntensity += (.41 * e - scene.environmentIntensity) * k;
@@ -175,8 +200,8 @@ function relight() {                                // 紙的亮度、顏色、�
 }
 function handsAct(now) {
   if (anchor && now - anchor.t > ([...holds.values()].some(h => h.f >= 0) ? CFG.lostHeldMs : CFG.lostMs)) { anchor = null; curl = 0; grip = 'wait'; start(.7); reset(); view.yaw = goalView.yaw; view.elev = goalView.elev; }
-  const ps = track.pointers(now); tips = ps.filter(p => !anchor || p.id !== anchor.id).map(p => { const [x, y] = toScreen(p.x, p.y); return { id: p.id, x, y, down: p.down, fist: p.pose === 'fist' }; });
-  if (now - seen > 120) { ghosts.forEach(G => G.hide()); setTouch(ghosts, [0, 0]); }
+  const ps = track.pointers(now); tips = ps.filter(p => !anchor || p.id !== anchor.id).map(p => { const [x, y] = toScreen(p.x, p.y); const k = track.hands.find(h => h.id === p.id)?.poke; return { id: p.id, x, y, down: p.down, fist: p.pose === 'fist', poke: k && toScreen(...k) }; });
+  if (now - seen > 120) { shapes.forEach(G => G.hide()); setTouch(shapes, [0, 0], 1); }
   for (const p of tips) { if (p.down && !was.get(p.id)) grab(p.id, p.x, p.y, p.fist, true); else if (p.down) drag(p.id, p.x, p.y, now); else if (was.get(p.id)) release(p.id); was.set(p.id, p.down); }
   for (const id of was.keys()) if (!tips.some(p => p.id === id)) { release(id); was.delete(id); }
 }
@@ -205,11 +230,12 @@ let prev = performance.now(); const times = [], qa = new THREE.Quaternion(), qb 
 function frame(now) {
   requestAnimationFrame(frame); const dt = clamp((now - prev) / 1000, 0, .1); prev = now; times.push(dt); if (times.length > 120) times.shift();
   try { detect(now); handsAct(now); } catch (e) { console.error(e); }
+  lastOne(now);
   // 自動折／攤開：一面接一面
   if (auto) { auto.t += dt; let live = false; auto.order.forEach((f, i) => { const k = clamp((auto.t - i * .24) / .4, 0, 1), to = auto.dir > 0 ? net.max : 0; if (k < 1) live = true; goal[f] = auto.from[f] + (to - auto.from[f]) * ease(k); }); if (!live) auto = null; }
   const busy = [...holds.values()].some(h => h.f >= 0), full = net.order.every(f => goal[f] === net.max && net.max - ang[f] < .02);
   if (full && !done && !(auto && auto.dir < 0)) { done = true; party = true; doneAt = now; everFolded = true; goalView.elev = .5; }
-  if (party && (grip !== 'shut' || curl < .45)) { party = false; doneAt = now; hop = 1; confetti.burst(obj.localToWorld(new THREE.Vector3(0, .5, 0)), edge); meshes.forEach(m => m.userData.flash = 1); }          // 握著折好的，等手張開再慶祝
+  if (party && (grip !== 'shut' || curl < .45 || (now - doneAt > 350 && curl < .78))) { party = false; doneAt = now; hop = 1; confetti.burst(obj.localToWorld(new THREE.Vector3(0, .5, 0)), edge); meshes.forEach(m => m.userData.flash = 1); }          // 握著折好的，等手張開再慶祝
   if (!full && done && !busy && !auto) { done = party = false; if (!anchor) reset(); }
   // 位置：在手上就完全跟著手；不在手上就浮在畫面中間
   const turning = [...holds.values()].some(h => h.f < 0); if (!turning) { spin.v *= Math.exp(-dt * 2.6); if (Math.abs(spin.v) < .02) spin.v = 0; if (anchor) spin.yaw += spin.v * dt; else { goalView.yaw += spin.v * dt; view.yaw += spin.v * dt; } }          // 轉完放手還會慢慢滑一下
@@ -218,7 +244,7 @@ function frame(now) {
   hop = Math.max(0, hop - dt / .55); blend = Math.min(1, blend + dt / blendT); const k = ease(blend), kind = net.kind;
   folded = clamp(net.order.reduce((s, f) => s + ang[f], 0) / net.order.length / net.max, 0, 1);
   if (!busy) { const c = anchor ? flatC.clone().multiplyScalar(1 - folded) : centre(ang); off.lerp(c, 1 - Math.exp(-dt * 9)); }
-  let P, E; if (anchor) { qa.copy(anchor.q).multiply(qb.setFromAxisAngle(UP, anchor.yaw + spin.yaw)); E = CFG.palmEdge[kind] * (1 - .28 * THREE.MathUtils.smoothstep(curl, .6, 1)); const n = UP.clone().applyQuaternion(anchor.q);
+  let P, E; if (anchor) { qa.copy(anchor.q).multiply(qb.setFromAxisAngle(UP, anchor.yaw + spin.yaw)); E = CFG.palmEdge[kind] * (1 - .6 * THREE.MathUtils.smoothstep(curl, .8, .98)); const n = UP.clone().applyQuaternion(anchor.q);
     // 手掌正對鏡頭時，折好的立體只看得到一面，所以讓它在掌心上微微側過來
     lean = near(lean, THREE.MathUtils.smoothstep(folded, .55, 1) * THREE.MathUtils.smoothstep(n.dot(anchor.pos.clone().normalize().negate()), .72, .97) * (1 - THREE.MathUtils.smoothstep(curl, .3, .7)), dt, 5); if (lean > .002) qa.premultiply(qb.setFromAxisAngle(RIGHT, .5 * lean)).premultiply(qb.setFromAxisAngle(UP, -.5 * lean)); P = anchor.pos.clone().addScaledVector(n, .01 + E * (.012 + .3 * lean)); }
   else { qa.setFromAxisAngle(RIGHT, view.elev).multiply(qb.setFromAxisAngle(UP, view.yaw)); E = fit(); P = new THREE.Vector3(0, .004 + .0025 * Math.sin(now / 700), -CFG.far); }
@@ -227,35 +253,33 @@ function frame(now) {
   obj.position.copy(off).multiplyScalar(-obj.scale.x).applyQuaternion(obj.quaternion).add(mid); obj.updateMatrixWorld(true);
   flutter(dt); shape(); obj.updateMatrixWorld(true);
   const rg = ring.userData; rg.t += dt; ring.visible = !!anchor && rg.t < .75; if (ring.visible) { const t = rg.t / .75; ring.position.copy(anchor.pos); ring.quaternion.copy(anchor.q).multiply(LIE); ring.scale.setScalar(.03 + .1 * (1 - (1 - t) ** 3)); ring.material.opacity = .85 * (1 - t); }
-  if (anchor && ghosts[0].on) shade.put(anchor.pos, qb.copy(anchor.q).multiply(LIE), blend * (1 - .6 * THREE.MathUtils.smoothstep(curl, .4, .8)), edge * .95, .3 * folded); else shade.m.visible = false;
+  if (anchor && shapes[0].on) shade.put(anchor.pos, qb.copy(anchor.q).multiply(LIE), blend * (1 - .6 * THREE.MathUtils.smoothstep(curl, .4, .8)), edge * .95, .3 * folded); else shade.m.visible = false;
   confetti.step(dt);
   // 被指到的面亮一點；折到定位閃一下
   const hot = new Set([...holds.values()].map(h => h.f)); if (!holds.size) { tips.forEach(p => { const h = pick(p.x, p.y, true); if (h && h.f !== net.base) hot.add(h.f); }); if (hoverMouse !== net.base) hot.add(hoverMouse); }
   meshes.forEach((m, f) => { const u = m.userData; u.flash = Math.max(0, u.flash - dt / .5); u.hot = near(u.hot, hot.has(f) ? 1 : 0, dt, 14); m.material[0].emissiveIntensity = .13 * u.hot + .4 * u.flash; });
-  sun.target.position.copy(obj.position); sun.position.copy(obj.position).add(SUN); marks(kind); renderer.render(scene, camera);
+  sun.target.position.copy(obj.position); sun.position.copy(obj.position).add(SUN); marks(kind); hm.draw(renderer, camera); renderer.render(scene, camera);
   document.querySelectorAll('.tip').forEach((el, i) => { const p = tips[i]; el.className = 'tip' + (p ? ' on' + (p.down ? ' down' : '') : ''); if (p) el.style.transform = `translate(${p.x}px,${p.y}px)`; });
   if (ready) say(camError || hint(now));
 }
 function hint(now) {
   if (done && !party && now - doneAt < 6000) return anchor ? everFist ? '折好了！再握一次拳，就會攤開' : '折好了！' : src ? '折好了！把手打開，接住它' : '折好了！';
-  if ([...holds.values()].some(h => h.f >= 0)) return '';
+  if ([...holds.values()].some(h => h.f >= 0)) return ''; if (last?.lean) return !src ? '點一下最後一面，就合起來' : anchor ? '捏一下最後一面，或輕輕握拳，就合起來' : '捏一下最後一面，就合起來';      // 說「捏」不說「碰」：手疊在手掌上時，捏的手勢認得比單伸一根手指準
   if (!src) return everFolded ? '' : '拉住一個面，往上折'; if (!anchor) return done ? '' : '把手打開，接住展開圖';
   return !everFist && !done ? '慢慢握拳，把它折起來' : !everFolded || (everFist && now - doneAt < 16000 && !done) ? '也可以用另一隻手，捏住一個面折' : '';
 }
-function marks(kind) {                              // 正在折的地方標出夾角；握拳折的時候標一個就好
-  let fs = [...holds.values()].filter(h => h.f >= 0).map(h => h.f); if (!fs.length && anchor && (grip === 'fold' || grip === 'open') && curl > .06) fs = [net.order[0]];
-  const els = document.querySelectorAll('.deg'); arcs.forEach((m, i) => {
-    const f = fs[i], el = els[i]; m.visible = f !== undefined; if (m.visible) { const a = V(net.faces[f].axis).applyQuaternion(obj.quaternion), v = obj.position.clone().normalize(); m.material.opacity = .8 * THREE.MathUtils.smoothstep(Math.abs(a.dot(v)), .2, .5); } el.classList.toggle('on', m.visible); if (!m.visible) return; const F = net.faces[f], A = V(F.axis), P = m.geometry.attributes.position, deg = 180 - ang[f] * DEG, isFull = goal[f] === net.max && net.max - ang[f] < .02, mid = V(F.a).add(V(F.poly.find(p => Math.abs(V(p).sub(V(F.a)).cross(A).length()) < 1e-6 && V(p).distanceTo(V(F.a)) > .1) ?? F.a)).multiplyScalar(.5), par = [...ang];
-    // 扇形畫在摺線中點，從上一面掃到這一面
-    P.setXYZ(0, ...V(Nets.place(net, par, F.parent, mid.toArray())).toArray()); const o = V(F.out), a0 = Math.PI, a1 = ang[f]; for (let j = 0; j <= 24; j++) { const p = mid.clone().addScaledVector(o.clone().applyAxisAngle(A, a0 + (a1 - a0) * j / 24), .3); P.setXYZ(j + 1, ...V(Nets.place(net, par, F.parent, p.toArray())).toArray()); } P.needsUpdate = true;
-    const tag = mid.clone().addScaledVector(o.clone().applyAxisAngle(A, a1), kind === 'cube' ? 1.28 : 1.12), q = project(obj.localToWorld(V(Nets.place(net, par, F.parent, tag.toArray())))); el.classList.toggle('full', isFull); el.textContent = `${isFull && kind === 'tetra' ? deg.toFixed(1) : Math.round(deg)}°`;
-    el.style.transform = `translate(${clamp(X(q[0]), 50, innerWidth - 50)}px,${Math.max(60, q[1])}px) translate(-50%,-50%)`;
+function marks(kind) {                              // 正在折的面旁邊標出夾角；握拳折的時候標一個就好
+  let fs = [...holds.values()].filter(h => h.f >= 0).map(h => h.f); if (!fs.length && anchor && (grip === 'fold' || grip === 'open') && curl > .06 && curl < .9) fs = [net.order[0]];
+  document.querySelectorAll('.deg').forEach((el, i) => {
+    const f = fs[i]; el.classList.toggle('on', f !== undefined); if (f === undefined) return; const F = net.faces[f], deg = 180 - ang[f] * DEG, full = goal[f] === net.max && net.max - ang[f] < .02, far = Math.max(...F.poly.map(p => V(p).sub(V(F.a)).dot(V(F.out))));
+    const c = V(F.c), q = onScreen(f, c.addScaledVector(V(F.out), far * 1.28 - c.clone().sub(V(F.a)).dot(V(F.out))).toArray()); el.classList.toggle('full', full); el.textContent = `${full && kind === 'tetra' ? deg.toFixed(1) : Math.round(deg)}°`;      // 放在這一面的外側，不蓋住紙
+    el.style.transform = `translate(${clamp(X(q[0]), 50, innerWidth - 50)}px,${clamp(q[1], 60, innerHeight * .8)}px) translate(-50%,-50%)`;
   });
 }
 
 async function loadHands() {
   const fs = await FilesetResolver.forVisionTasks('vendor/mp/wasm');
-  const make = delegate => HandLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: 'models/hand_landmarker.task', delegate }, runningMode: 'VIDEO', numHands: 2 });
+  const make = delegate => HandLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: 'models/hand_landmarker.task', delegate }, runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: .3 });
   try { return await make('GPU'); } catch { return make('CPU'); }
 }
 async function openCam(facing) {
@@ -268,9 +292,10 @@ const failed = e => { console.error(e); camError = e.name === 'NotAllowedError' 
 let facing = 'user'; $('flip').onclick = async () => { const to = facing === 'user' ? 'environment' : 'user'; $('flip').disabled = true; try { await openCam(to); facing = to; } catch { try { await openCam(facing); } catch (e) { failed(e); } } $('flip').disabled = false; anchor = null; track.clear(); };
 
 load('cube', 0); resize(); edge = fit(); requestAnimationFrame(frame);
+const FLOOD = new THREE.MeshBasicMaterial({ color: 0xff00ff, side: THREE.DoubleSide });
 window.__net = { state: () => ({ kind: net.kind, i: net.i, ang: ang.map(a => a * DEG), goal: goal.map(a => a * DEG), max: net.max * DEG, base: net.base, order: net.order, done, palm: !!anchor, grip, curl, holds: [...holds.values()].map(h => h.f), tips, yaw: anchor ? spin.yaw : view.yaw, elev: view.elev, pos: mid.toArray(), raw: anchor?.raw, on: anchor?.pos?.toArray(), quat: obj.quaternion.toArray(), edge, blend, everFolded, cost, fps: times.length / times.reduce((a, b) => a + b, 0), msg: $('msg').className === 'off' ? '' : $('msg').textContent, deg: [...document.querySelectorAll('.deg.on')].map(e => e.textContent) }),
   // 測試用：面 f 的施力點，折到 t（0～1）時在畫面的哪裡（鏡像之前）；fake：換成假的手部資料
-  spot: (f, t) => { const a = [...ang]; if (t !== undefined) a[f] = t * net.max; return onScreen(f, Nets.lever(net, f, net.faces[f].c), a); }, pick, load, dbg: { view: cam2d.cv }, project: a => project(V(a)), fake: h => { hands = h; },
+  spot: (f, t) => { const a = [...ang]; if (t !== undefined) a[f] = t * net.max; return onScreen(f, Nets.lever(net, f, net.faces[f].c), a); }, pull: (f, dx, dy) => { const q = onScreen(f, net.faces[f].c, held(f, 0)); return pull({ f, t0: 0, ox: 0, oy: 0 }, q[0] + dx, q[1] + dy) / net.max; }, pick, load, set: (f, t) => { goal[f] = t * net.max; }, dbg: { view: cam2d.cv }, project: a => project(V(a)), flood: on => { net.faces.forEach((_, f) => { const m = meshes[f]; if (on) { m.userData.keep = m.material; m.material = [FLOOD, FLOOD]; } else m.material = m.userData.keep; }); hm.draw(renderer, camera); renderer.render(scene, camera); }, real: () => hands, fake: h => { hands = h; },
   box: () => { const q = net.faces.flatMap((F, f) => F.poly.map(p => onScreen(f, p))), x = q.map(p => p[0]), y = q.map(p => p[1]); return [Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y)]; } };
 try { hands = await loadHands(); say('請允許使用鏡頭（畫面不會上傳）'); await openCam('user'); $('flip').classList.toggle('on', phone); } catch (e) { failed(e); }
 ready = true;
