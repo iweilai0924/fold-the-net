@@ -153,7 +153,7 @@ function bend(w) {                                  // 手指彎的程度：張�
   const d = (a, b) => Math.hypot(w[a].x - w[b].x, w[a].y - w[b].y, w[a].z - w[b].z), r = [5, 9, 13, 17].map(m => d(m, m + 3) / Math.max(d(m, m + 1) + d(m + 1, m + 2) + d(m + 2, m + 3), 1e-6)).sort((a, b) => a - b); return Math.sqrt(Math.max(0, 1 - (r[1] + r[2]) / 2));
 }
 function catchIt(hd, P, now) {                      // 展開圖落到這隻手上
-  anchor = { id: hd.id, f: new Palm.Lock(), up: P.up, t: now, base: hd.bend, yaw: 0, bend: new Palm.Euro(1.3, 2.5) }; hold(P, now); start(.5); spin.yaw = spin.v = 0; grip = 'wait'; curl = 0;
+  hd.helper = false; anchor = { id: hd.id, f: new Palm.Lock(), up: P.up, t: now, base: hd.bend, yaw: 0, bend: new Palm.Euro(1.3, 2.5) }; hold(P, now); start(.5); spin.yaw = spin.v = 0; grip = 'wait'; curl = 0;
   const r = RIGHT.clone().applyQuaternion(anchor.q.clone().invert()); anchor.yaw = Math.atan2(-r.z, r.x) + .18; ring.userData.t = 0; hop = 1;      // 接住時，展開圖的橫向對齊畫面的橫向，之後就固定在手上
 }
 function hold(P, now) { anchor.raw = P.pos; const s = anchor.f.push(P, now, [...holds.values()].some(h => h.f >= 0)); anchor.pos = V(s.pos); anchor.q = palmQ(s.up, s.dir); anchor.up = P.up; anchor.t = now; }
@@ -170,8 +170,8 @@ function detect(now) {
   if (ds.length) seen = now;
   ds.forEach(d => { d.hd = track.hands.find(h => Math.abs(h.rx - (d.lm[4].x + d.lm[8].x) / 2 * W / H) + Math.abs(h.ry - (d.lm[4].y + d.lm[8].y) / 2) < 1e-9); d.P = Palm.solve(d.lm, d.wl, W, H, fpx(), d.hd?.up ?? null); if (d.hd && d.P) { d.hd.up = d.P.up; d.hd.bend = bend(d.wl); d.hd.poke = [d.lm[8].x * W / H, d.lm[8].y]; } });
   ds = ds.filter(d => d.hd && d.P);
-  // 托著紙的手換了編號（追丟又回來）：離原來的位置夠近就當成同一隻。要是追丟之後才出現的手；原本就在旁邊捏紙的那隻不算
-  if (anchor && !ds.some(d => d.hd.id === anchor.id)) { const d = ds.filter(d => !holds.has(d.hd.id) && d.hd.born > anchor.t).map(d => [V(d.P.pos).distanceTo(anchor.pos), d]).sort((a, b) => a[0] - b[0])[0]; if (d && d[0] < .1) { anchor.id = d[1].hd.id; } }
+  // 托著紙的手換了編號（追丟又回來）：離原來的位置夠近就當成同一隻。捏過紙的那隻不算，不然紙會跳到另一隻手上。模型偶爾會有一格把同一隻手認成兩隻、再丟掉舊的，所以剛出現的手也要算
+  if (anchor && !ds.some(d => d.hd.id === anchor.id)) { const d = ds.filter(d => !holds.has(d.hd.id) && !d.hd.helper && (d.hd.born > anchor.t - 400 || d.g.pose === 'open')).map(d => [V(d.P.pos).distanceTo(anchor.pos), d]).sort((a, b) => a[0] - b[0])[0]; if (d && d[0] < .1) { anchor.id = d[1].hd.id; } }
   if (!anchor && ![...holds.keys()].some(k => k[0] === 'h')) for (const d of ds) { if (d.hd.down || d.g.pose !== 'open') { d.hd.openAt = null; continue; } d.hd.openAt ??= now; if (now - d.hd.openAt > CFG.catchMs) { holds.clear(); catchIt(d.hd, d.P, now); break; } }
   let g = 1; const w = [0, 0], used = new Set();
   for (const d of ds) {
@@ -202,7 +202,7 @@ function handsAct(now) {
   if (anchor && now - anchor.t > ([...holds.values()].some(h => h.f >= 0) ? CFG.lostHeldMs : CFG.lostMs)) { anchor = null; curl = 0; grip = 'wait'; start(.7); reset(); view.yaw = goalView.yaw; view.elev = goalView.elev; }
   const ps = track.pointers(now); tips = ps.filter(p => !anchor || p.id !== anchor.id).map(p => { const [x, y] = toScreen(p.x, p.y); const k = track.hands.find(h => h.id === p.id)?.poke; return { id: p.id, x, y, down: p.down, fist: p.pose === 'fist', poke: k && toScreen(...k) }; });
   if (now - seen > 120) { shapes.forEach(G => G.hide()); setTouch(shapes, [0, 0], 1); }
-  for (const p of tips) { if (p.down && !was.get(p.id)) grab(p.id, p.x, p.y, p.fist, true); else if (p.down) drag(p.id, p.x, p.y, now); else if (was.get(p.id)) release(p.id); was.set(p.id, p.down); }
+  for (const p of tips) { if (p.down && !was.get(p.id)) { grab(p.id, p.x, p.y, p.fist, true); const hd = track.hands.find(h => h.id === p.id); if (hd && anchor && holds.has(p.id)) hd.helper = true; } else if (p.down) drag(p.id, p.x, p.y, now); else if (was.get(p.id)) release(p.id); was.set(p.id, p.down); }
   for (const id of was.keys()) if (!tips.some(p => p.id === id)) { release(id); was.delete(id); }
 }
 
