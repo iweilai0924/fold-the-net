@@ -38,11 +38,11 @@
 
   // One Euro：不動時穩、動得快時跟得上
   class Euro {
-    constructor(min, beta) { this.min = min; this.beta = beta; this.t = null; }
+    constructor(min, beta, dead = 0) { this.min = min; this.beta = beta; this.dead = dead; this.t = null; }   // dead：比這個還慢就當作沒在動
     step(x, t) {
       if (this.t === null) { this.t = t; this.x = x; this.dx = 0; return x; }
       const dt = Math.max((t - this.t) / 1000, 1e-3), al = c => 1 / (1 + 1 / (2 * Math.PI * c * dt)); this.t = t;
-      this.dx += al(1) * ((x - this.x) / dt - this.dx); this.x += al(this.min + this.beta * Math.abs(this.dx)) * (x - this.x); return this.x;
+      this.dx += al(1) * ((x - this.x) / dt - this.dx); this.x += al(this.min + this.beta * Math.max(0, Math.abs(this.dx) - this.dead)) * (x - this.x); return this.x;
     }
   }
   class Filter {
@@ -50,6 +50,15 @@
     reset() { const mk = (m, b) => [0, 1, 2].map(() => new Euro(m, b)); this.pos = mk(1.6, 12); this.up = mk(.9, 1.2); this.dir = mk(.9, 1.2); }
     push(p, t) { const go = k => p[k].map((v, i) => this[k][i].step(v, t)); return { pos: go('pos'), up: norm(go('up')), dir: norm(go('dir')) }; }
   }
-  const Palm = { solve, Filter };
+  // 把東西固定在手上：畫面位置幾乎不平滑（才不會和手錯開），遠近和傾斜比較會抖，多平滑一點
+  class Lock {
+    constructor() { this.u = new Euro(1.3, 90, .03); this.v = new Euro(1.3, 90, .03); this.z = new Euro(1.3, 5); this.up = [0, 1, 2].map(() => new Euro(1.3, 4)); this.dir = [0, 1, 2].map(() => new Euro(1.3, 4)); }
+    // calm：另一隻手正在折，手掌常被擋到，傾斜就先少跟一點
+    push(p, t, calm) {
+      const m = calm ? .5 : 1.3, b = calm ? 1.5 : 4; for (const e of [...this.up, ...this.dir]) { e.min = m; e.beta = b; } const d = Math.exp(this.z.step(Math.log(-p.pos[2]), t)), u = this.u.step(p.pos[0] / -p.pos[2], t), v = this.v.step(p.pos[1] / -p.pos[2], t);
+      return { pos: [u * d, v * d, -d], up: norm(p.up.map((x, i) => this.up[i].step(x, t))), dir: norm(p.dir.map((x, i) => this.dir[i].step(x, t))) };
+    }
+  }
+  const Palm = { solve, Filter, Euro, Lock };
   if (typeof module !== 'undefined' && module.exports) module.exports = Palm; else root.Palm = Palm;
 })(typeof self !== 'undefined' ? self : this);
